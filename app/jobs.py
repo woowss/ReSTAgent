@@ -175,7 +175,8 @@ class Manager:
         return doc
 
     # ---------- 任务 ----------
-    def create_job(self, file_ids: list[str], stage: str, level: str) -> Job:
+    def create_job(self, file_ids: list[str], stage: str, level: str,
+                   mechanic: bool = False) -> Job:
         if stage not in ("zero", "first", "second", "third"):
             raise ValueError("未知审稿环节")
         if level not in ("light", "standard", "strict", "max"):
@@ -188,7 +189,14 @@ class Manager:
             files.append(info)
         if not files:
             raise ValueError("请先选择稿件")
-        job = Job(files, stage, level, self.cfg)
+        cfg = self.cfg
+        if mechanic:
+            # 机械审查：只用本地规则预检，完全不调用模型（省钱/离线可用）
+            import copy as _copy
+            cfg = _copy.deepcopy(self.cfg)
+            cfg.setdefault("debug", {})["mock"] = True
+        job = Job(files, stage, level, cfg)
+        job.mechanic = bool(mechanic)
         with self.lock:
             self.jobs[job.id] = job
         job.exports = {}
@@ -241,6 +249,12 @@ class Manager:
                         job.set_pct(_fe["file_id"], pct)
 
                 res = reviewer.review_file(doc, progress, job.cancel)
+                # 正文预览用：段落编号 + 纯文本（前端点意见时高亮定位）
+                try:
+                    res["paragraphs"] = [{"pid": para.pid, "text": para.text or ""}
+                                         for para in doc.paras if (para.text or "").strip()]
+                except Exception:  # noqa: BLE001
+                    res["paragraphs"] = []
                 fe["result"] = res
                 fe["status"] = "done" if not job.cancel.is_set() else "cancelled"
                 with job.lock:

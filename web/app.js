@@ -15,12 +15,23 @@ const state = {
   cfg: null, files: [], stage: "second", level: "standard",
   job: null, jobId: null, curFile: null, sel: null,
   filterSev: "all", filterStatus: "all", poll: null, exporting: false,
-  history: [], rules: null, stream: null, adminToken: null, adminStaff: [],
+  history: [], rules: null, stream: null, adminToken: null,
 };
 
 /* ---------------- 基础 ---------------- */
+function authToken() {
+  // 桌面模式由 desktop.py 拼 ?t=token；首页会把它换成 cookie，这里做兜底
+  try {
+    const t = new URLSearchParams(location.search).get("t");
+    if (t) { sessionStorage.setItem("ra_token", t); return t; }
+    return sessionStorage.getItem("ra_token") || "";
+  } catch (e) { return ""; }
+}
+
 async function api(path, { method = "GET", body = null, headers = null } = {}) {
   const opts = { method, headers: Object.assign({}, headers || {}) };
+  const tk = authToken();
+  if (tk) opts.headers["X-Auth-Token"] = tk;
   if (body) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
   const res = await fetch(path, opts);
   let data = {};
@@ -82,9 +93,14 @@ async function loadConfig() {
     renderApiState();
     fillSettings();
   } catch (e) {
-    toast("读取配置失败：" + e.message, true);
+    // 401 多半是没带访问令牌：不要中断后续初始化，给出可操作提示
+    if (/401|令牌/.test(e.message)) {
+      toast("没有访问权限：请用桌面启动器打开，或带上 ?t=令牌", true);
+    } else {
+      toast("读取配置失败：" + e.message, true);
+    }
   }
-  await loadHealth();
+  try { await loadHealth(); } catch (e) { /* 健康检查失败不影响使用 */ }
 }
 
 async function loadHealth() {
@@ -145,12 +161,58 @@ function fillSettings() {
   $("#cfgModelStandard").value = m.standard || "";
   $("#cfgModelStrict").value = m.strict || "";
   $("#cfgModelMax").value = m.max || "";
+  const v = c.vision_api || {};
+  if ($("#cfgVisionBase")) {
+    $("#cfgVisionBase").value = v.base_url || "";
+    $("#cfgVisionKey").value = "";
+    $("#visionKeyHint").textContent = v.api_key_set ? "已保存：" + (v.api_key_hint || "") : "（沿用主 Key）";
+    $("#cfgVisionModel").value = v.model || "";
+    $("#cfgVisionPerSheet").value = v.per_sheet || 2;
+  }
   $("#cfgChunk").value = ((c.review || {}).chunk_chars) || 2800;
   $("#cfgFont").value = ((c.export || {}).font) || "";
   $("#cfgMock").checked = !!(c.debug && c.debug.mock);
   const price = c.pricing || {};
   $("#cfgPriceIn").value = price.input_per_m === undefined ? 10 : price.input_per_m;
   $("#cfgPriceOut").value = price.output_per_m === undefined ? 30 : price.output_per_m;
+}
+
+
+/* ---------------- 最近记录（顶栏下拉） ---------------- */
+const STAGE_DESC = {
+  zero: "录用把关：属性、立论、内容密度、难度、体例",
+  first: "内容与结构：学术错误、逻辑、文风、结构标注",
+  second: "文字与语法：病句、错别字、用词、标点、中西混排",
+  third: "排版终审：导入 IDML + PDF，查网格、字体字号、越界与混排",
+  campaign: "活动策划案初审：依据《2026活动部教案》查板块、目标、流程与风险",
+};
+const STAGE_LABEL_CN = { zero: "零审", first: "一审", second: "二审", third: "三审", campaign: "策审" };
+
+function bindRecent() {
+  const btn = $("#btnRecent");
+  if (!btn) return;
+  setText("#stageDetail", STAGE_DESC[state.stage] || STAGE_DESC.second);
+}
+
+function renderRecent() {
+  const pop = $("#recentPop");
+  if (!pop) return;
+  const items = state.history || [];
+  if (!items.length) {
+    pop.innerHTML = '<div class="recent-item"><span class="recent-name">还没有记录</span></div>';
+    return;
+  }
+  pop.innerHTML = items.slice(0, 20).map((h) => `
+    <div class="recent-item" data-hist="${esc(h.id)}">
+      <span class="recent-name">${esc(h.file_name || h.name || "（未命名）")}</span>
+      <span class="recent-meta">${esc(STAGE_LABEL_CN[h.stage] || h.stage || "")} · ${esc((h.updated || h.created || "").slice(5, 16))}</span>
+    </div>`).join("");
+  pop.querySelectorAll("[data-hist]").forEach((el) => {
+    el.addEventListener("click", () => {
+      pop.classList.add("is-hidden");
+      openHistory(el.dataset.hist);
+    });
+  });
 }
 
 /* ---------------- 选稿 ---------------- */
@@ -196,16 +258,28 @@ async function uploadFiles(fileList) {
 }
 
 async function updateEstimate() {
+  const mech = !!(document.querySelector("#chkMechanic") || {}).checked;
+  if (mech) {
+    setText("#estCalls", "0 次");
+    setText("#estIn", "不调用模型");
+    setText("#estOut", "—");
+    setText("#estCost", "¥0");
+    return;
+  }
   const ok = state.files.filter((f) => !f.error);
   const chars = ok.reduce((a, f) => a + f.chars, 0);
-  if (!chars) { $("#estimate").textContent = "选择稿件后显示预估"; return; }
+  if (!chars) {
+    ["#estCalls", "#estIn", "#estOut", "#estCost"].forEach((k) => setText(k, "—"));
+    return;
+  }
   try {
     const r = await api("/api/estimate", { method: "POST", body: { stage: state.stage, level: state.level, chars } });
-    $("#estimate").textContent =
-      `预计 ${r.calls} 轮调用 · 输入约 ${(r.in_tokens / 1000).toFixed(1)}k tokens · ` +
-      `输出上限约 ${(r.out_tokens / 1000).toFixed(1)}k · 费用约 ¥${Number(r.cost || 0).toFixed(4)}`;
+    setText("#estCalls", `${r.calls} 次`);
+    setText("#estIn", `${(r.in_tokens / 1000).toFixed(1)}k tokens`);
+    setText("#estOut", `${(r.out_tokens / 1000).toFixed(1)}k tokens`);
+    setText("#estCost", `¥${Number(r.cost || 0).toFixed(2)}`);
   } catch (e) {
-    $("#estimate").textContent = "预估失败";
+    setText("#estCalls", "预估失败");
   }
 }
 
@@ -217,7 +291,10 @@ async function startReview() {
   try {
     const job = await api("/api/jobs", {
       method: "POST",
-      body: { file_ids: ok.map((f) => f.file_id), stage: state.stage, level: state.level },
+      body: {
+        file_ids: ok.map((f) => f.file_id), stage: state.stage, level: state.level,
+        mechanic: !!(document.querySelector("#chkMechanic") || {}).checked,
+      },
     });
     state.job = job; state.jobId = job.id; state.curFile = null; state.sel = null;
     showView("Running");
@@ -393,6 +470,60 @@ function currentFindings() {
   );
 }
 
+
+/* ---------------- 稿件预览与安全区 ---------------- */
+function docParagraphs(fileId) {
+  const f = ((state.job || {}).files || []).find((x) => x.file_id === fileId);
+  return (f && f.paragraphs) || (f && f.result && f.result.paragraphs) || [];
+}
+
+function renderDoc() {
+  const box = $("#docBody");
+  if (!box) return;
+  const r = curResult();
+  if (!r) { box.innerHTML = '<p class="doc-empty">还没有结果。</p>'; return; }
+  const paras = r.paragraphs || docParagraphs(state.curFile);
+  if (!paras.length) {
+    box.innerHTML = '<p class="doc-empty">这份稿子的原文不在结果里，可用右侧详情查看上下文。</p>';
+    return;
+  }
+  const sel = (r.findings || []).find((x) => x.id === state.sel);
+  box.innerHTML = paras.map((p, i) => {
+    const t = esc(p.text || "");
+    if (!sel || !sel.pid || sel.pid !== p.pid) return `<p>${t || "&nbsp;"}</p>`;
+    // 命中段落：把定位区间用 mark 标出来
+    const a = Math.max(0, sel.start || 0), b = Math.min(t.length, sel.end || 0);
+    if (b <= a) return `<p class="is-target">${t || "&nbsp;"}</p>`;
+    return `<p class="is-target">${t.slice(0, a)}<mark class="doc-mark active">${
+      t.slice(a, b)}</mark>${t.slice(b)}</p>`;
+  }).join("");
+  const mark = box.querySelector(".doc-mark.active");
+  if (mark) {
+    const top = mark.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+    box.scrollTo({ top: Math.max(0, top - box.clientHeight / 2), behavior: "smooth" });
+  }
+}
+
+function renderRail() {
+  const dots = $("#railDots");
+  if (!dots) return;
+  const all = (curResult() || {}).findings || [];
+  const done = all.filter((f) => f.status !== "pending").length;
+  dots.innerHTML = all.map((f) => {
+    const cls = ["rail-dot"];
+    if (f.status !== "pending") cls.push("done");
+    if (f.severity === "must") cls.push("must");
+    if (f.id === state.sel) cls.push("active");
+    return `<button class="${cls.join(" ")}" data-rail="${esc(f.id)}" title="${esc(f.problem || "")}"></button>`;
+  }).join("");
+  setText("#railCount", all.length ? `${done}/${all.length} 已处理` : "—");
+}
+
+function setText(sel, text) {
+  const el = $(sel);
+  if (el) el.textContent = text;
+}
+
 function renderResults() {
   const r = curResult();
   if (!r) return;
@@ -401,6 +532,8 @@ function renderResults() {
   renderList();
   renderCounts();
   renderDetail();
+  renderDoc();
+  renderRail();
   renderUsage(state.job);
   $("#btnExport").disabled = false;
 }
@@ -534,7 +667,7 @@ function renderDetail() {
   if (!f) { box.innerHTML = `<div class="empty">选择左侧一条意见查看详情</div>`; return; }
   box.innerHTML = detailHTML(f);
   const ta = $("#editAfter");
-  if (ta) ta.focus({ preventScroll: true });
+  // 不抢焦点：按 A/X 要能连续处理下一条（原为 ta.focus）
 }
 
 /* ---------------- 决定 ---------------- */
@@ -617,6 +750,7 @@ async function loadHistory() {
   try {
     const r = await api("/api/history");
     state.history = r.items || [];
+    if (window.renderRecent) renderRecent();
     renderHistory();
   } catch (e) {
     console.warn("历史读取失败", e);
@@ -624,6 +758,7 @@ async function loadHistory() {
 }
 
 function renderHistory() {
+  if (!document.querySelector("#historyList")) return;
   const box = $("#historyList");
   if (!state.history.length) {
     box.innerHTML = `<div class="hint">暂无历史记录。完成一次审稿后会自动保存。</div>`;
@@ -700,6 +835,11 @@ async function saveSettings() {
       max: $("#cfgModelMax").value.trim(),
     },
     review: { chunk_chars: parseInt($("#cfgChunk").value, 10) || 2800 },
+    vision_api: {
+      base_url: ($("#cfgVisionBase") || {}).value ? $("#cfgVisionBase").value.trim() : "",
+      model: ($("#cfgVisionModel") || {}).value ? $("#cfgVisionModel").value.trim() : "",
+      per_sheet: parseInt(($("#cfgVisionPerSheet") || {}).value, 10) || 2,
+    },
     export: { font: $("#cfgFont").value },
     pricing: {
       input_per_m: parseFloat($("#cfgPriceIn").value) || 0,
@@ -709,6 +849,8 @@ async function saveSettings() {
   };
   const key = $("#cfgKey").value.trim();
   if (key) patch.api.api_key = key;
+  const vkey = ($("#cfgVisionKey") || {}).value ? $("#cfgVisionKey").value.trim() : "";
+  if (vkey) patch.vision_api.api_key = vkey;
   try {
     state.cfg = await api("/api/config", { method: "POST", body: patch });
     renderApiState();
@@ -744,6 +886,29 @@ async function testConnection() {
   } catch (e) {
     box.className = "hint test-result bad";
     box.textContent = "失败：" + e.message;
+  }
+}
+
+async function testVision() {
+  const box = $("#visionTestMsg");
+  if (box) { box.className = "hint"; box.textContent = "测试中…（会真实发一张图给视觉模型）"; }
+  try {
+    const r = await api("/api/check", { method: "POST", body: { vision: true } });
+    if (r.ok) {
+      if (box) {
+        box.className = "hint test-result ok";
+        box.innerHTML = `视觉模型可用：${esc(r.model)} · ${r.ms}ms · 回复「${esc(r.reply || "")}」`;
+      }
+      return;
+    }
+    if (box) {
+      box.className = "hint test-result bad";
+      box.innerHTML = `<b>不可用</b>：${esc(r.error || r.hint || "未知原因")}` +
+        (r.model ? `<br>模型：<code>${esc(r.model)}</code>` : "") +
+        (r.base ? `<br>Base：<code>${esc(r.base)}</code>` : "");
+    }
+  } catch (e) {
+    if (box) { box.className = "hint test-result bad"; box.textContent = "失败：" + e.message; }
   }
 }
 
@@ -857,9 +1022,7 @@ async function loadAdminState() {
     const r = await api("/api/admin/state", { method: "POST", body: {}, headers: adminHeaders() });
     const a = r.admin || {};
     const ad = a.api_defaults || {};
-    $("#adminNotice").value = a.notice || "";
-    $("#adminVersion").value = a.version || "";
-    $("#adminBase").value = ad.base_url || "";
+        $("#adminBase").value = ad.base_url || "";
     const m = ad.models || {};
     $("#adminModelLight").value = m.light || "";
     $("#adminModelStandard").value = m.standard || "";
@@ -868,40 +1031,14 @@ async function loadAdminState() {
     $("#adminSendKey").checked = !!ad.send_key;
     $("#adminKey").value = "";
     $("#adminKey").placeholder = ad.api_key_set ? "已保存：" + (ad.api_key_hint || "") + "（留空则沿用）" : "可选";
-    state.adminStaff = (a.staff || []).map((s) => ({ name: s.name || "", role: s.role || "" }));
-    renderAdminStaff();
     $("#adminMsg").textContent = "";
   } catch (e) {
     $("#adminMsg").textContent = "读取管理员配置失败：" + e.message;
   }
 }
 
-function renderAdminStaff() {
-  $("#staffRows").innerHTML = state.adminStaff.map((s, i) => `
-    <div class="staff-row">
-      <input class="input" data-staff-name="${i}" value="${esc(s.name)}" placeholder="姓名" />
-      <input class="input" data-staff-role="${i}" value="${esc(s.role)}" placeholder="角色" />
-      <button class="btn btn-mini" data-staff-del="${i}">删除</button>
-    </div>`).join("");
-}
-
-function collectStaff() {
-  const names = $$("#staffRows [data-staff-name]");
-  const roles = $$("#staffRows [data-staff-role]");
-  const out = [];
-  names.forEach((inp, i) => {
-    const name = inp.value.trim();
-    const role = roles[i] ? roles[i].value.trim() : "";
-    if (name || role) out.push({ name, role });
-  });
-  return out;
-}
-
 async function saveAdmin() {
   const body = {
-    notice: $("#adminNotice").value,
-    version: $("#adminVersion").value.trim(),
-    staff: collectStaff(),
     api_defaults: {
       base_url: $("#adminBase").value.trim(),
       models: {
@@ -916,9 +1053,7 @@ async function saveAdmin() {
   };
   try {
     const r = await api("/api/admin/save", { method: "POST", body, headers: adminHeaders() });
-    state.adminStaff = ((r.admin || {}).staff || []).map((s) => ({ name: s.name || "", role: s.role || "" }));
-    renderAdminStaff();
-    $("#adminKey").value = "";
+      $("#adminKey").value = "";
     $("#adminMsg").textContent = "已保存管理员设置";
     await loadConfig();
     toast("管理员设置已保存");
@@ -964,6 +1099,12 @@ function bind() {
     if (!b) return;
     state.stage = b.dataset.stage;
     $$(".stage").forEach((x) => x.classList.toggle("is-active", x === b));
+    state.stageDesc = STAGE_DESC[state.stage] || "";
+    setText("#stageDetail", state.stageDesc || STAGE_DESC.second);
+    if (state.stage !== "third") {
+      // 从三审切回文稿环节：恢复稿件状态文案与按钮可用性
+      renderFiles();
+    }
     updateEstimate();
   });
   $("#levelList").addEventListener("click", (e) => {
@@ -974,6 +1115,13 @@ function bind() {
     updateEstimate();
   });
 
+  document.querySelector("#chkMechanic")?.addEventListener("change", () => {
+    const on = document.querySelector("#chkMechanic").checked;
+    setText("#startInfo", on
+      ? "机械审查：只用本地规则，不调用模型，零成本"
+      : (state.files.filter((f) => !f.error).length ? "可以开始审稿" : "请先放入稿件"));
+    updateEstimate();
+  });
   $("#btnStart").addEventListener("click", startReview);
   $("#btnDemo").addEventListener("click", loadDemo);
   $("#btnCancel").addEventListener("click", async () => {
@@ -1005,7 +1153,7 @@ function bind() {
     const c = e.target.closest("[data-id]");
     if (!c) return;
     state.sel = c.dataset.id;
-    renderList(); renderDetail();
+    renderList(); renderDetail(); renderDoc(); renderRail();
   });
 
   $("#detail").addEventListener("click", async (e) => {
@@ -1051,19 +1199,20 @@ function bind() {
     catch (err) { toast("打开失败：" + err.message, true); }
   });
 
-  $("#historyList").addEventListener("click", (e) => {
+  document.querySelector("#historyList")?.addEventListener("click", (e) => {
     const del = e.target.closest("[data-hist-del]");
     if (del) { e.stopPropagation(); deleteHistory(del.dataset.histDel); return; }
     const item = e.target.closest("[data-hist]");
     if (item) openHistory(item.dataset.hist);
   });
-  $("#btnRefreshHistory").addEventListener("click", loadHistory);
+  document.querySelector("#btnRefreshHistory")?.addEventListener("click", loadHistory);
 
   $("#btnSettings").addEventListener("click", openDrawer);
   $("#btnCloseDrawer").addEventListener("click", closeDrawer);
   $("#drawerMask").addEventListener("click", closeAllDrawers);
   $("#btnSaveCfg").addEventListener("click", saveSettings);
   $("#btnTest").addEventListener("click", testConnection);
+  if ($("#btnTestVision")) $("#btnTestVision").addEventListener("click", testVision);
 
   $("#btnRules").addEventListener("click", openRules);
   $("#btnCloseRules").addEventListener("click", closeAllDrawers);
@@ -1078,18 +1227,6 @@ function bind() {
   $("#btnAdminLogin").addEventListener("click", adminLogin);
   $("#btnAdminSave").addEventListener("click", saveAdmin);
   $("#btnAdminPwd").addEventListener("click", changeAdminPassword);
-  $("#btnAddStaff").addEventListener("click", () => {
-    state.adminStaff = collectStaff();
-    state.adminStaff.push({ name: "", role: "" });
-    renderAdminStaff();
-  });
-  $("#staffRows").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-staff-del]");
-    if (!b) return;
-    state.adminStaff = collectStaff();
-    state.adminStaff.splice(+b.dataset.staffDel, 1);
-    renderAdminStaff();
-  });
 
   $("#btnAiClose").addEventListener("click", () => {
     closeStream();
@@ -1097,12 +1234,52 @@ function bind() {
   });
 
   document.addEventListener("keydown", async (e) => {
+    if (e.isComposing) return;                       // 中文输入法组字时不抢键
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
     if ($("#viewResults").classList.contains("is-hidden")) return;
+    const list = currentFindings();
     const f = (curResult()?.findings || []).find((x) => x.id === state.sel);
+    if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); return step(1); }
+    if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); return step(-1); }
+    if (e.key === "Escape") { closeAllDrawers(); $("#sideList")?.classList.remove("is-open"); return; }
     if (!f) return;
-    if (e.key === "a" || e.key === "A") { e.preventDefault(); try { await decide(f.id, "accepted"); } catch (err) { toast(err.message, true); } }
+    if (e.key === "a" || e.key === "A" || e.key === "Enter") { e.preventDefault(); try { await decide(f.id, "accepted"); } catch (err) { toast(err.message, true); } }
     if (e.key === "x" || e.key === "X") { e.preventDefault(); try { await decide(f.id, "rejected"); } catch (err) { toast(err.message, true); } }
+  });
+
+  // 上一条 / 下一条
+  window.step = function (dir) {
+    const list = currentFindings();
+    if (!list.length) return;
+    const i = list.findIndex((x) => x.id === state.sel);
+    const j = Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i) + dir));
+    state.sel = list[j].id;
+    renderList(); renderDetail(); renderDoc(); renderRail();
+  };
+
+  // 安全区圆点
+  $("#railDots")?.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-rail]");
+    if (!b) return;
+    state.sel = b.dataset.rail;
+    renderList(); renderDetail(); renderDoc(); renderRail();
+  });
+
+  // 清单浮层开关
+  $("#btnToggleSide")?.addEventListener("click", () => {
+    $("#sideList")?.classList.toggle("is-open");
+  });
+
+  // 最近记录下拉
+  $("#btnRecent")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("#recentPop");
+    if (!pop) return;
+    pop.classList.toggle("is-hidden");
+    if (!pop.classList.contains("is-hidden")) renderRecent();
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".recent")) $("#recentPop")?.classList.add("is-hidden");
   });
 }
 
@@ -1114,8 +1291,12 @@ function bind() {
   $('.stage[data-stage="second"]').classList.add("is-active");
   $('.level[data-level="standard"]').classList.add("is-active");
   renderFiles();
+  renderRail();
   loadHistory();
+  bindRecent();
   loadConfig().then(() => {
-    if (new URLSearchParams(location.search).get("demo") === "1") loadDemo();
+    const q = new URLSearchParams(location.search);
+    if (q.get("demo") === "1") loadDemo();
+    if (q.get("settings") === "1") openDrawer();
   });
 })();

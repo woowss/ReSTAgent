@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import pathlib
+import sys
+import threading
 
 from . import APP_VERSION, paths
 
@@ -28,6 +31,16 @@ DEFAULTS = {
         "standard": "deepseek-chat",
         "strict": "deepseek-reasoner",
         "max": "deepseek-reasoner",
+        "vision": "",               # 三审视觉判定用的模型；留空 = 用 standard
+    },
+    # 视觉模型可以单独走一套 API（很多视觉模型与文本模型不在同一服务商/Key）
+    # base_url / api_key 留空则沿用上面 api 的设置。
+    "vision_api": {
+        "base_url": "",
+        "api_key": "",
+        "model": "",
+        "timeout": 900,
+        "per_sheet": 2,             # 一张拼版放几页（2 = 每 2 页一次视觉调用）
     },
     # 力度 -> 审稿强度（轮次由 pipeline 解释）
     "levels": {
@@ -77,6 +90,9 @@ def _deep_merge(base: dict, patch: dict) -> dict:
     return out
 
 
+_SAVE_LOCK = threading.Lock()
+
+
 def load() -> dict:
     data: dict = {}
     if CONFIG_PATH.exists():
@@ -84,22 +100,43 @@ def load() -> dict:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         except Exception:
             data = {}
+            # 读坏了不能静默退回默认值——用户会以为 Key 丢了
+            try:
+                broken = CONFIG_PATH.with_suffix(".json.broken")
+                CONFIG_PATH.replace(broken)
+                print("[ReSTAgent] 配置文件损坏，已备份为 %s 并恢复默认值" % broken.name,
+                      file=sys.stderr)
+            except Exception:
+                pass
     return _deep_merge(DEFAULTS, data)
 
 
 def save(patch: dict) -> dict:
-    cfg = _deep_merge(load(), patch or {})
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    return cfg
+    """读-改-写全程加锁，并写临时文件后原子替换。
+
+    直接 write_text 有两个问题：并发保存会互相覆盖；写到一半断电会留下
+    截断的 config.json，下次 load() 退化成默认值、API Key 凭空消失。
+    """
+    with _SAVE_LOCK:
+        cfg = _deep_merge(load(), patch or {})
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, CONFIG_PATH)
+        return cfg
 
 
 def masked(cfg: dict) -> dict:
     """返回给前端的配置副本：隐藏 key 明文与管理员密码哈希。"""
     out = copy.deepcopy(cfg)
-    key = out.get("api", {}).get("api_key") or ""
-    out["api"]["api_key_set"] = bool(key)
-    out["api"]["api_key_hint"] = (key[:4] + "…" + key[-4:]) if len(key) > 8 else ("****" if key else "")
-    out["api"]["api_key"] = ""
+    for section in ("api", "vision_api"):
+        sec = out.get(section)
+        if not isinstance(sec, dict):
+            continue
+        key = sec.get("api_key") or ""
+        sec["api_key_set"] = bool(key)
+        sec["api_key_hint"] = (key[:4] + "…" + key[-4:]) if len(key) > 8 else ("****" if key else "")
+        sec["api_key"] = ""
     out["admin"] = mask_admin(out.get("admin") or {})
     return out
 
